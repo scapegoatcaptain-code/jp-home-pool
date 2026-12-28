@@ -1,0 +1,94 @@
+name: Refresh JP home pool
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/refresh.yml"
+  schedule:
+    # Every 6 hours (UTC). Volunteer nodes churn; the client also
+    # health-checks and fails over between refreshes.
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: refresh-jp-pool
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Checkout upstream generator (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: erick-hj010/vpngate-auto-sub
+          # Pinned commit reviewed 2026-12-28. Bump deliberately, not automatically.
+          ref: d398d6b933b8bc0468097bf8aefc5014ef7e256e
+          path: .upstream
+
+      - name: Generate Japan TCP pool
+        run: |
+          set -euo pipefail
+          for attempt in 1 2; do
+            if python3 .upstream/scripts/build_clash.py \
+              --country JP \
+              --tcp-only \
+              --quality balanced \
+              --top-n 16 \
+              --no-ur \
+              --out jp-pool.yaml \
+              --state pool-state.json; then
+              break
+            fi
+            if [ "$attempt" = "2" ]; then
+              echo "Generation failed twice; keeping previous pool file."
+              exit 1
+            fi
+            echo "Attempt $attempt failed, retrying in 60s..."
+            sleep 60
+          done
+
+      - name: Validate pool
+        run: |
+          set -euo pipefail
+          test -s jp-pool.yaml
+          count=$(grep -c 'type: openvpn' jp-pool.yaml || true)
+          echo "OpenVPN nodes: $count"
+          if [ "$count" -lt 3 ]; then
+            echo "Pool too thin ($count nodes); refusing to publish."
+            exit 1
+          fi
+          if grep -qE 'proto: udp' jp-pool.yaml; then
+            echo "UDP node leaked into TCP-only pool; refusing to publish."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import re, sys
+          text = open("jp-pool.yaml", encoding="utf-8").read()
+          if "proxies:" not in text:
+              sys.exit("jp-pool.yaml has no proxies section")
+          names = re.findall(r"^- name:\s*(.+)$", text, re.M)
+          print(f"proxy entries: {len(names)}")
+          PY
+
+      - name: Commit if changed
+        run: |
+          set -euo pipefail
+          rm -rf .upstream
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add jp-pool.yaml pool-state.json
+          if git diff --cached --quiet; then
+            echo "No changes."
+            exit 0
+          fi
+          git commit -m "chore: refresh JP home pool ($(date -u +%Y-%m-%dT%H:%MZ))"
+          git push
