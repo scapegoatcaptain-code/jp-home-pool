@@ -1,0 +1,109 @@
+# 日本家宽（机场前置）— v2rayN / Mihomo 主配置
+# 使用前只改一处：把 __AIRPORT_CLASH_SUB_URL__ 换成你机场的 Clash/Mihomo 订阅链接。
+# 机场链接只存在你本地这份文件里，不要把填好的版本上传到任何公开仓库或发给别人。
+# v2rayN：整份导入为自定义配置，核心选 mihomo，Socks 端口留空，先用系统代理模式。
+
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: false
+unified-delay: true
+tcp-concurrent: true
+
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+  # 业务 DNS 经日本家宽出口解析，避免 IP 在日本、DNS 在本地的错位。
+  nameserver:
+    - https://8.8.8.8/dns-query#日本家宽-自动
+    - https://1.1.1.1/dns-query#日本家宽-自动
+  # 解析机场节点与家宽节点服务器地址本身，走直连 DNS，避免死锁。
+  proxy-server-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+
+proxy-providers:
+  airport:
+    type: http
+    url: "__AIRPORT_CLASH_SUB_URL__"
+    interval: 86400
+    path: ./providers/airport.yaml
+    proxy: DIRECT
+    health-check:
+      enable: true
+      url: https://1.1.1.1/cdn-cgi/trace
+      expected-status: 200
+      interval: 300
+      lazy: true
+  jp-home:
+    type: http
+    # 日本家宽池订阅链接（GitHub Actions 每 6 小时保鲜，jsDelivr CDN 分发）
+    url: "https://cdn.jsdelivr.net/gh/scapegoatcaptain-code/jp-home-pool@main/jp-pool.yaml"
+    interval: 3600
+    path: ./providers/jp-home.yaml
+    proxy: DIRECT
+    # 池中每个 OpenVPN 节点都经机场前置拨号，握手从境外发起。
+    override:
+      dialer-proxy: "前置-机场"
+    health-check:
+      enable: true
+      url: https://1.1.1.1/cdn-cgi/trace
+      expected-status: 200
+      interval: 180
+      lazy: false
+
+proxy-groups:
+  # 前置只负责出境：fallback 按机场原顺序取第一个活的，
+  # 不用 url-test，避免前置频繁跳动把家宽隧道反复打断。
+  - name: "前置-机场"
+    type: fallback
+    use:
+      - airport
+    exclude-filter: "(?i)剩余|到期|过期|流量|官网|订阅|重置|套餐|距离下次|expire|traffic|reset|官网地址"
+    url: https://1.1.1.1/cdn-cgi/trace
+    expected-status: 200
+    interval: 60
+    lazy: false
+    timeout: 5000
+    hidden: true
+  - name: "日本家宽-自动"
+    type: url-test
+    use:
+      - jp-home
+    url: https://1.1.1.1/cdn-cgi/trace
+    expected-status: 200
+    interval: 180
+    tolerance: 100
+    lazy: false
+    timeout: 8000
+  # 注册、登录等怕中途换 IP 的活：开工前在这里手动钉一个节点，
+  # 全程不换；节点死了就停手等它恢复或换一个重新开始，不要切回自动组硬撑。
+  - name: "日本家宽-手动"
+    type: select
+    use:
+      - jp-home
+  - name: "节点选择"
+    type: select
+    proxies:
+      - "日本家宽-自动"
+      - "日本家宽-手动"
+      - "前置-机场"
+      - DIRECT
+
+rules:
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT,no-resolve
+  - MATCH,节点选择
